@@ -1,0 +1,10 @@
+# Local files: keep artifacts/ tracked (never ignore artifacts/).
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+runs/
+node_modules/
+.env
+.env.*
+*.log
