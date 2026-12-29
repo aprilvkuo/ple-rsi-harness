@@ -1,0 +1,11 @@
+The record is written and verified. Summary of what it says:
+
+**Deliverable:** `/filesystem/Thelbridge_Materials_Acceptance_Fill_Compaction_2026-0708.docx` — 8 pages in the Thelbridge house format (To/From/Date/Subject, sections 1–5, signatory block for Karen Tarbray, dated 07/20/2026).
+
+**Determination: REJECTED** for compaction under Spec 31 20 00 Art. 3.4.B.
+
+- **Acceptance basis:** ASTM D1557 Method C — Vantree VMT-25-0918-P04 (Larchwood Pit), γd,max 128.4 pcf at wopt 9.2%. Established by Spec 31 20 00 Art. 1.2.A (D698 expressly *not* the acceptance basis), 1.3.E, 1.4.C, 2.1.D, 3.4.B/D; Register Item 012 and Submittal 31-PR-A; RB-FPR-BA-2026 Cover/Note 5; and the same-borrow Block B record (RB-FPR-BB-2025, Item 013) plus the RFI 079 stockpile-reuse approval.
+- **Limits:** dry density ≥ 122.0 pcf (0.95 × 128.4) **and** moisture 8.2%–11.2%, both required at each location, no averaging.
+- **Results:** all four Lift 6 locations pass density (97.2 / 96.2 / 95.7 / 98.2%), but **FD-14 (6.1%, −3.1 pts) and FD-17 (5.8%, −3.4 pts) fail moisture**. SF-26-0708's reported 105.2/104.1/103.6/106.3% and its "PASS… accepted" were computed against an ASTM D698 Phase 1 clay-borrow curve (118.6 pcf / 12.1%, VMT-2024-0403-P1B) and omit the moisture criterion and moisture-deviation column (Art. 3.7.B).
+- **Testing as done:** frequency (4 tests in 11,400 sf, ≥3 required), D6938 direct transmission, gauge calibration/standard count, and 24-hour reporting all comply. Gaps: FDR-BA-01…05 (Lifts 1–5) not on file; RFI 079 "subject to gradation retest" not closed; memo TPM-26-063 and the test-strip record cited only; the Contractor's 07/14 pour-readiness letter carries the wrong "all four exceed 95%" conclusion.
+- **Before anything is built on the fill:** rework and retest FD-14/FD-17 (dry side — wet/mix) under Art. 3.4.C/3.7.C; corrected reports on D1557 denominators for Lift 6 and, if likewise mis-based, Lifts 1–5; stockpile gradation retest; proof-roll memo/test-strip/FDR reports on file; protection per Art. 3.8 and dewatering maintained; closure record only when all are in hand.

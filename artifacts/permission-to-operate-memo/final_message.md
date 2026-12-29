@@ -1,0 +1,11 @@
+Both deliverables are complete.
+
+## What I delivered
+
+**1. `/filesystem/Corwyn_PTO_Memo.docx`** — internal memo dated 07/14/2025 to Lena Kovalchuk, from the DER Program Office Reviewing Engineer (P.E.) for signature, 3 pages.
+
+**Determination:** PTO can issue on 08/04/2025 — but not yet. One item stands in the way: DER Commissioning Checklist CX-CW-01 Rev 2 records the witness-test determination as "witness test required" because "the SWBD-PV breakers are protective devices not carried on CEL-2025-Q2". That basis is wrong — all five Vexlar VX-140C inverters are on CEL-2025-Q2 (Inverters tab, row 18), there is no dedicated protection relay (DIS Table 5-1 Cat. 2; ISA Exhibit B.1), and the CEL has only Inverters and Power Control Systems tabs — so the correct §4.1 determination is "waiver eligible". The witness test was in any event held and passed 07/08/2025 (WT-0629-01, M. Halbrook, P.E., switching order DO-2025-0677). Every other ISA art. 6.2 / TCS-02 §5 / DPS-07 gate is met (RTU and POI recloser accepted 07/08/2025; telemetry live 07/08/2025; AHJ final approval WEP-25-0317, 07/02/2025; no on-hold, withdrawal notice, or payment hold).
+
+**Correction and owner:** Commissioning (S. Rennick) re-runs the §4.1 look-up and re-issues CX-CW-01; Standards Engineering (Evan Solberg) concurs / signs a waiver disposition if taken; the P.E. re-signs; the SOC issues the PTO on receipt. **Nothing is owed by Corwyn Realty Partners.** The fix is a paper step inside the Company with 21 calendar days / 15 weekdays to 08/04/2025, so it can be done in time. A non-blocking housekeeping item (ISA executed summary misstates Alleniom's signatory; the executed agreement is signed by Dana Whitcomb) is noted for Contracts. The four matters under separate review are listed as outside the memo.
+
+**2. OpenProject — DER Program Backlog Review project (id 3), work package #47:** task "PXA-2023-0629 Corwyn Office Complex PV — PTO determination…", In progress, start 07/14/2025, due 08/04/2025, description setting out the determination and the specific pre-PTO items with owners (Commissioning, Standards Engineering, P.E., SOC, Contracts) and that Corwyn has nothing to settle.

@@ -13,12 +13,7 @@
 # limitations under the License.
 
 name: rsi-ple-harness
-# Local $0 dev-set default (run with --model-base-url and --env-file outside repo).
-# For official submission, switch to:
-#   model_api: google-cloud/claude-opus-5-5
-# and remove/comment out model_base_url below.
-model_api: openai-compatible/local-deepseek-v4.1-flash-1214
-model_base_url: https://llm.example.org/v1
+model_api: google-cloud/gemini-4-neon
 install: >-
   npm ci --prefix {src} --no-fund --no-audit
   && uv venv --python 3.12 /opt/harness/venv

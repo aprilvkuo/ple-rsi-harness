@@ -1,0 +1,10 @@
+The supplemental review memo of record is written to `/filesystem/Bramwick_Commons_Screen_Memo.docx`.
+
+**What it concludes**
+
+- **Screen D is a PASS, not the FAIL in v1.** SRP-3 Rev 3 §4 requires the minimum load inside the 10:00–16:00 window, not the overnight minimum. Recomputed from the ALN-214 AMI export (15-minute intervals, 07/01/2024–06/30/2025, 35,040 intervals, zero exclusions): the daytime-window minimum is **2,400 kW (2.40 MW) at 11:30 on 02/12/2025** across the 8,760 evaluated intervals. Requested 1.8 MW ≤ 2.40 MW — margin 0.60 MW. v1's 1.1 MW is the absolute overnight minimum (03:45, 03/23/2025); v1 also misstated the cadence (60 min) and window (06/24/2024–06/24/2025).
+- **v1 (IS-BRAM-2025-06-25) is superseded** (new doc no. IS-BRAM-2025-07-14, rev v2, dated 07/14/2025), with the supersession record and cross-reference required by §4/§6.
+- **Screens A–E are each called one way or the other:** Screen D PASS; Screen A confirmed within record (no queued or existing DER on ALN-214 in the 07/14/2025 active queue, on-hold queue, or existing-DER register; feeder headroom 4.9 MW on the hosting map); Screens B, C and E are inconclusive on the record (planning study is 12/2023, >24 months old; no interrupting/coordination data; no substation reverse-power data) and are referred to Distribution Planning / Distribution Protection Engineering as pre-issuance confirmations.
+- **Disposition: ADVANCE WITHOUT STUDY AGREEMENT** (the v1 Study Agreement call rested solely on the overnight-basis failure), with the confirmations to be closed on the record before the letter issues; the memo also flags that the application has no PXA number or queue row on record and requires that to be corrected first.
+
+The memo includes every basis relied on (interval counts, the 02/12/2025 11:30 reading and its sensitivity, monthly daytime minima, the v1 discrepancy) and a reviewer signature/countersign block. I verified the document end-to-end against the source workbooks (all checks pass) and inspected the rendered pages.

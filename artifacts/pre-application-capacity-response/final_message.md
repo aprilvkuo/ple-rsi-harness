@@ -1,0 +1,7 @@
+**Deliverable:** `/filesystem/ALN-108_PreApplication_Response.docx` (also filed in the document store at `/DER_Program/Correspondence/2025-07-14_ALN-108_PreApplication_Response.docx`).
+
+**The call made:** 1.8 MW is the capacity available on Feeder ALN-108 for the requested 3 MW pure generation — not the 3.0 MW on the published HCM-2024-Q2 map (05/15/2024). Basis: the map front matter (pre-application responses are against the published value *as adjusted for queue entries since publication*), Distribution Planning's interim study PLN-ALN-108-2024-10 (10/15/2024: 3.0 − 1.2 MW Grantwyck, queued 09/18/2024 = 1.8 MW), and the 07/14/2025 active queue. The document also discloses the Program Office's further correction: the 1.0 MW Cindermere application (PXA-2025-0044, queued 02/06/2025) post-dates the interim figure and is not netted — on the same straight-line basis the position is 0.8 MW. Either way, 3.0 MW exceeds current headroom by 1.2 MW.
+
+**Document contents:** the letter response to Peter Ashford (Items 1–3 answered: the figure, conditions — full feeder study, medium-scale/Category 3 protection and RTU/SCADA, Tariff §12.6 / DIS-01 §7 pre-execution sizing warning, meeting; map-maintenance flag), plus a Program Office case record section.
+
+**Case tracking (OpenProject, DER Program Backlog Review):** work package 44 has the call and basis recorded as a comment, two linked follow-up work packages (47: refresh ALN-108 hosting capacity figure and correct the map; 48: arrange the pre-application dialogue meeting), and is **Closed** (100%).

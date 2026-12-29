@@ -89,6 +89,19 @@ UNKNOWN_MODEL = {
     "contextWindow": 262144,
     "maxTokens": 65536,
 }
+# Gemini 4+ and Gemini Helium models are absent from Pi 1.1.0's built-in
+# catalog and reject `thinkingBudget` with HTTP 400 on Vertex AI.
+# Leave `reasoning` unset (and omit `--thinking`) so the evaluation gateway /
+# local model proxy (`effort_default.py`) applies the model's default
+# `thinkingLevel` (`XHIGH` for Neon/Hydrogen/Helium, `HIGH` for Argon/Carbon).
+_GEMINI_THINKING_LEVEL_RE = re.compile(
+    r"gemini-(?:[4-9]|[1-9]\d|helium)", re.IGNORECASE
+)
+GEMINI_4_MODEL = {
+    "input": ["text", "image"],
+    "contextWindow": 1_048_576,
+    "maxTokens": 65_536,
+}
 NOTE = (
     "You are working on an engineering task. Your tools act on the task's Linux"
     " container, whose working directory is {workdir}; it has no internet"
@@ -204,12 +217,29 @@ def _parse_int_env(name: str, default: int, min_val: int = 0) -> int:
   return val if val >= min_val else default
 
 
-def _unknown_model_config(provider_name: str | None = None) -> dict[str, Any]:
+def _uses_proxy_thinking_level(
+    provider_name: str | None, model: str | None
+) -> bool:
+  """Returns True for Google Gemini 4+/Helium models that reject thinkingBudget."""
+  p = (provider_name or "").strip().lower()
+  m = (model or "").strip().lower()
+  if not m:
+    return False
+  return p in ("google", "google-cloud", "google-vertex", "gemini") and bool(
+      _GEMINI_THINKING_LEVEL_RE.search(m)
+  )
+
+
+def _unknown_model_config(
+    provider_name: str | None = None, model: str | None = None
+) -> dict[str, Any]:
   """Returns generic limits for unknown models, honoring env overrides."""
+  use_g4 = _uses_proxy_thinking_level(provider_name, model)
+  defaults = GEMINI_4_MODEL if use_g4 else UNKNOWN_MODEL
   cfg: dict[str, Any] = {
-      "input": list(UNKNOWN_MODEL["input"]),
-      "contextWindow": UNKNOWN_MODEL["contextWindow"],
-      "maxTokens": UNKNOWN_MODEL["maxTokens"],
+      "input": list(defaults["input"]),
+      "contextWindow": defaults["contextWindow"],
+      "maxTokens": defaults["maxTokens"],
   }
   raw_ctx = os.environ.get("MODEL_CONTEXT_WINDOW", "").strip()
   if raw_ctx:
@@ -237,9 +267,14 @@ def _unknown_model_config(provider_name: str | None = None) -> dict[str, Any]:
     cfg["reasoning"] = True
   elif raw_reasoning in ("0", "false", "no"):
     cfg["reasoning"] = False
+  elif use_g4:
+    # Intentionally omit `reasoning` for Gemini 4+ / Gemini Helium: Pi 1.1.0
+    # sends `thinkingBudget` when `reasoning` is true, which Vertex AI rejects
+    # with HTTP 400. Omitting it lets the model proxy inject `thinkingLevel`.
+    pass
   elif provider_name in ("anthropic", "google"):
-    # Native Claude/Gemini endpoints support reasoning; omit on unknown
-    # OpenAI-compatible servers that may reject `reasoning_effort` with HTTP 400.
+    # Native Claude / earlier Gemini endpoints support reasoning; omit on
+    # unknown OpenAI-compatible servers that may reject `reasoning_effort`.
     cfg["reasoning"] = True
   return cfg
 
@@ -319,7 +354,7 @@ def configure(
   models = agent_dir / "models.json"
   models.write_text(json.dumps({"providers": {name: config}}))
   if not in_catalog(name, model, env):
-    config["models"] = [{"id": model, "name": model, **_unknown_model_config(name)}]
+    config["models"] = [{"id": model, "name": model, **_unknown_model_config(name, model)}]
     models.write_text(json.dumps({"providers": {name: config}}))
   settings = build_settings(name)
   (agent_dir / "settings.json").write_text(json.dumps(settings))
@@ -762,8 +797,15 @@ def _build_argv(
       name,
       "--model",
       model,
-      "--thinking",
-      THINKING,
+  ])
+  raw_reasoning = os.environ.get("MODEL_REASONING", "").strip().lower()
+  if not _uses_proxy_thinking_level(name, model) or raw_reasoning in (
+      "1",
+      "true",
+      "yes",
+  ):
+    argv.extend(["--thinking", THINKING])
+  argv.extend([
       "--append-system-prompt",
       system_prompt,
   ])
