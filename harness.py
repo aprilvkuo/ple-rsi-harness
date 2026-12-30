@@ -19,7 +19,7 @@ Runs Pi on a task container through `taskbridge.Relay`. `task-tools.ts` routes
 `TASK_TOOLS_READONLY=1` to omit `write` and `edit` for read-only verification
 passes). After the main Solver completes with sufficient remaining budget and
 new/modified deliverables on disk, an optional fresh-context Adversarial Critic
-loop (`RSI_CRITIC_MAX_ROUNDS`, default 2) independently audits the deliverables
+loop (`RSI_CRITIC_MAX_ROUNDS`, default 1) independently audits the deliverables
 and triggers targeted Solver repair only on concrete, evidence-backed hard
 defects, guarded by pre-change backups and structural rollback checks.
 """
@@ -52,11 +52,11 @@ STOP_BEFORE_SEC = 90
 CATALOG_TIMEOUT_SEC = 30
 # Compaction budget aligned with settings.json and rsi-compact.ts.
 # floor(0.8 * 40000) = 32000 summary output tokens (vs 13107 default).
+# Context window ceiling and image LRU masking auto-scale inside rsi-compact.ts
+# from the active model's contextWindow (>=500k -> 750k effectiveWindow, image
+# LRU disabled by default; <500k -> 200k effectiveWindow, keepRecentImages=3).
 COMPACTION_RESERVE_TOKENS = 40000
 COMPACTION_KEEP_RECENT_TOKENS = 20000
-COMPACT_MAX_WINDOW_TOKENS = 200000
-DEFAULT_OBS_MASK_KEEP_RECENT_IMAGES = 3
-DEFAULT_OBS_MASK_MAX_IMAGE_AGE_TURNS = 12
 # Provider-safe Pi retry & HTTP idle defaults (aligned with pi-opus reference).
 RETRY_SETTINGS = {
     "maxRetries": 8,
@@ -65,9 +65,9 @@ RETRY_SETTINGS = {
 }
 HTTP_IDLE_TIMEOUT_MS = 3_600_000
 # Adversarial Critic loop budgets (overridable via env vars).
-DEFAULT_CRITIC_MAX_ROUNDS = 2
+DEFAULT_CRITIC_MAX_ROUNDS = 1
 DEFAULT_CRITIC_MIN_REMAINING_SEC = 900
-CRITIC_MAX_SEC = 1200
+CRITIC_MAX_SEC = 600
 REPAIR_MAX_SEC = 1200
 MAX_FINAL_MESSAGE_AUDIT_CHARS = 32000
 MIN_FINAL_MESSAGE_AUDIT_CHARS = 40
@@ -152,6 +152,11 @@ CRITIC_SYSTEM_PROMPT = (
     " write/edit tools are disabled, and you MUST NOT create, modify, or delete"
     " any file inside {workdir}. If you need a temporary script, write it only"
     " to /tmp/critic_audit.py and never touch workspace deliverables.\n\n"
+    "Focus strictly on score-blocking hard constraints, physical or"
+    " operating-mode boundary transitions (where active equipment, geometry,"
+    " loads, limits, or configuration change across stages/modes), numerical"
+    " consistency, and missing required deliverables; ignore minor formatting,"
+    " wording, or stylistic nits.\n\n"
     "Do NOT trust the solver's summary claim and do NOT reuse any solver-written"
     " audit or check script. Re-read the original task instruction and all"
     " relevant input specification, contract, addendum, and schema files"
@@ -668,8 +673,15 @@ def _count_integrity_changes(
 class Run:
   """Tracks JSON stream events from a single Pi subprocess run."""
 
-  def __init__(self, session: taskbridge.Session, model: str):
-    self.session, self.model, self.replies = session, model, 0
+  def __init__(
+      self, session: taskbridge.Session, model: str, phase: str = "solver"
+  ):
+    self.session, self.model, self.phase, self.replies = (
+        session,
+        model,
+        phase,
+        0,
+    )
     self.last_text = ""
 
   async def on_event(self, event: dict[str, Any]) -> None:
@@ -694,7 +706,12 @@ class Run:
       stop_reason = message.get("stopReason")
       # input_tokens counts cached prompt tokens too
       u = message.get("usage") or {}
-      out_tokens = u.get("output", 0)
+      raw_in = int(u.get("input", 0) or 0)
+      cache_read = int(u.get("cacheRead", 0) or 0)
+      cache_write = int(u.get("cacheWrite", 0) or 0)
+      out_tokens = int(u.get("output", 0) or 0)
+      total_in = raw_in + cache_read + cache_write
+      uncached = raw_in + cache_write
       if stop_reason == "error":
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
@@ -708,12 +725,21 @@ class Run:
         )
       await self.session.usage(
           self.model,
-          input_tokens=u.get("input", 0)
-          + u.get("cacheRead", 0)
-          + u.get("cacheWrite", 0),
+          input_tokens=total_in,
           output_tokens=out_tokens,
-          cache_read_tokens=u.get("cacheRead", 0),
+          cache_read_tokens=cache_read,
       )
+      if isinstance(u, dict) and any(
+          k in u for k in ("input", "cacheRead", "cacheWrite", "output")
+      ):
+        hit_pct = (100.0 * cache_read / total_in) if total_in > 0 else 0.0
+        usage_line = (
+            f"[rsi-usage] phase={self.phase} turn={self.replies}"
+            f" in={total_in} uncached={uncached} cache_read={cache_read}"
+            f" hit_pct={hit_pct:.1f} out={out_tokens}"
+        )
+        print(usage_line, file=sys.stderr, flush=True)
+        await self.session.log(usage_line)
     elif kind == "tool_execution_start":
       await self.session.log(
           f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
@@ -747,17 +773,8 @@ def _base_env(
       NODE_NO_WARNINGS="1",
       TASK_WORKDIR=workdir,
       TASK_TOOLS_READONLY="1" if readonly else "0",
-      RSI_COMPACT_MAX_WINDOW_TOKENS=str(COMPACT_MAX_WINDOW_TOKENS),
       RSI_COMPACT_RESERVE_TOKENS=str(COMPACTION_RESERVE_TOKENS),
       RSI_COMPACT_KEEP_RECENT_TOKENS=str(COMPACTION_KEEP_RECENT_TOKENS),
-  )
-  env.setdefault(
-      "RSI_OBS_MASK_KEEP_RECENT_IMAGES",
-      str(DEFAULT_OBS_MASK_KEEP_RECENT_IMAGES),
-  )
-  env.setdefault(
-      "RSI_OBS_MASK_MAX_IMAGE_AGE_TURNS",
-      str(DEFAULT_OBS_MASK_MAX_IMAGE_AGE_TURNS),
   )
   return env
 
@@ -822,9 +839,10 @@ async def _run_pi(
     prompt: str,
     stop_before_sec: float,
     log_prefix: str,
+    phase: str = "solver",
     wall_timeout_sec: float | None = None,
 ) -> tuple[taskbridge.Finished | None, Run, bool]:
-  run = Run(session, model)
+  run = Run(session, model, phase=phase)
   coro = taskbridge.run_process(
       argv,
       session,
@@ -1008,6 +1026,7 @@ async def solve(session: taskbridge.Session) -> str:
           prompt=session.instruction,
           stop_before_sec=STOP_BEFORE_SEC,
           log_prefix="pi: ",
+          phase="solver",
       )
       if not solver_run.replies:
         stderr_tail = done.stderr[-2000:] if done else "timeout"
@@ -1115,6 +1134,7 @@ async def solve(session: taskbridge.Session) -> str:
               prompt=critic_prompt,
               stop_before_sec=STOP_BEFORE_SEC,
               log_prefix=f"pi-critic-r{round_idx}: ",
+              phase=f"critic-r{round_idx}",
               wall_timeout_sec=float(critic_budget),
           )
         critic_sec = time.monotonic() - t_c0
@@ -1195,6 +1215,7 @@ async def solve(session: taskbridge.Session) -> str:
               prompt=repair_prompt,
               stop_before_sec=STOP_BEFORE_SEC,
               log_prefix=f"pi-repair-r{round_idx}: ",
+              phase=f"repair-r{round_idx}",
               wall_timeout_sec=float(repair_budget),
           )
         else:
@@ -1226,6 +1247,7 @@ async def solve(session: taskbridge.Session) -> str:
                 prompt=repair_prompt,
                 stop_before_sec=STOP_BEFORE_SEC,
                 log_prefix=f"pi-repair-r{round_idx}: ",
+                phase=f"repair-r{round_idx}",
                 wall_timeout_sec=float(repair_budget),
             )
         repair_sec = time.monotonic() - t_r0
@@ -1253,8 +1275,9 @@ async def solve(session: taskbridge.Session) -> str:
           session.final_message = best_final
         if repair_timed_out:
           break
-        # Refresh deliverables list for any subsequent round.
-        post_repair_snap = await _snapshot_workdir(session)
-        deliverables = _diff_deliverables(before_snap, post_repair_snap) or deliverables
+        if round_idx < max_rounds:
+          # Refresh deliverables list for any subsequent round.
+          post_repair_snap = await _snapshot_workdir(session)
+          deliverables = _diff_deliverables(before_snap, post_repair_snap) or deliverables
 
   return session.final_message or FALLBACK_EMPTY_FINAL

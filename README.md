@@ -26,13 +26,29 @@ The harness also preserves native support for `google-cloud/claude-opus-5-5` (`a
 |---|---|
 | `submission.yaml` | Model declaration (`google-cloud/gemini-4-neon`), install command, and serve entrypoint |
 | `serve.py` | WebSocket entrypoint invoking `harness.solve` |
-| `harness.py` | Pi runner with Gemini 4+/Helium, native Anthropic/Gemini & OpenAI-compatible routing, fresh-context read-only Adversarial Critic-Repair loop (supporting files, `final_message`-only, and mixed rubric tasks), and backup/rollback guards |
+| `harness.py` | Pi runner with Gemini 4+/Helium, native Anthropic/Gemini & OpenAI-compatible routing, single-round bounded read-only Adversarial Critic-Repair loop (`RSI_CRITIC_MAX_ROUNDS=1`, `CRITIC_MAX_SEC=600`, supporting files, `final_message`-only, and mixed rubric tasks), backup/rollback guards, and per-turn `[rsi-usage]` prefix-cache telemetry |
 | `task-tools.ts` | Relays `read`, `write`, `edit`, and `bash` into the task container (with `TASK_TOOLS_READONLY=1` support) |
 | `deliverable-verify.ts` | Pre-settle deliverable integrity check, truncation/markup-leak recovery, and `final_message`-only compatibility |
-| `rsi-compact.ts` | Dynamic context compaction (capped conservative effective window with auto-ledger), sticky text & LRU image observation masking, and circuit-breaker fallback |
+| `rsi-compact.ts` | Context-window-aware KV-cache-safe compaction (`>=500k` models scale to `750k` effective window with image LRU disabled by default and gated behind `maskHigh`; `<500k` models retain `200k` cap and image LRU), sticky text masking with 8-turn anti-thrash cooldown, passive omission markers, auto-ledger, and circuit-breaker fallback |
 | `log_compress.ts` | Bounded tool output compression |
 | `taskbridge.py` | Competition serve/relay protocol |
 | `package.json`, `package-lock.json` | Pinned Pi 1.1.0 dependency tree |
+
+## KV-Cache-Safe 1M Scaling & Bounded Critic (v1.1)
+
+- **Large-Context (`>=500k`) Watermark & Image-LRU Protection (`rsi-compact.ts`)**: Models with
+  `contextWindow >= 500,000` (e.g., `1,048,576`-token Gemini 4) automatically scale their effective
+  compaction ceiling to `750,000` (`maskHigh=562,500`, `maskLow=337,500`, `softThreshold=600,000`,
+  `hardThreshold=675,000`) and disable image LRU eviction by default (`keepRecentImages=-1`,
+  `maxImageAgeTurns=-1`, and gated behind `maskHigh` even if explicitly enabled), preventing early
+  mid-prefix mutations that break implicit KV prefix caching. Smaller `<500k` models preserve the
+  `200k` cap and `keepRecentImages=3` / `maxImageAgeTurns=12` defaults. Passive omission markers
+  replace `"re-read if needed"` text, and an 8-turn masking cooldown (bypassed at `hardThreshold`)
+  prevents consecutive-turn prefix cache thrashing.
+- **Single-Round Bounded Critic-Repair & Usage Telemetry (`harness.py`)**: Defaults to 1 focused
+  read-only Critic round (`RSI_CRITIC_MAX_ROUNDS=1`, `CRITIC_MAX_SEC=600`, soft wrap-up at `450s`)
+  targeting score-blocking hard constraints, physical/operating-mode boundary transitions, numerical
+  consistency, and missing deliverables, plus one compact `[rsi-usage]` telemetry line per turn.
 
 ## Verification & Local Testing
 

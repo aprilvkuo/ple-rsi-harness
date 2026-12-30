@@ -3,12 +3,16 @@
  * with dual-container adaptation and zero-probe Auto-Ledger.
  *
  * Key capabilities:
- * - Dynamic watermarks (`resolveWatermarks`) from effective context window
- *   capped by `RSI_COMPACT_MAX_WINDOW_TOKENS` (default 200k -> maskHigh=150k,
- *   maskLow=90k, softThreshold=160k).
- * - Sticky Observation Masking (`ENABLE_OBS_MASK` default true) on `context`
- *   event, protecting the 8 most recent tool results and latest unmasked read
- *   of edited files.
+ * - Dynamic watermarks (`resolveWatermarks`) scaled from model `contextWindow`:
+ *   large-context models (>= 500k, e.g. 1M Gemini 4) cap at 750k
+ *   (maskHigh=562.5k, maskLow=337.5k, softThreshold=600k, hardThreshold=675k),
+ *   while smaller models (< 500k) keep the conservative 200k cap (overridable
+ *   via `RSI_COMPACT_MAX_WINDOW_TOKENS` / `COMPACT_MAX_WINDOW_TOKENS`).
+ * - KV-cache-safe Sticky Observation Masking (`ENABLE_OBS_MASK` default true)
+ *   with an 8-turn anti-thrash cooldown (bypassed at `hardThreshold`) and
+ *   image LRU eviction disabled by default on >= 500k models (and gated behind
+ *   `maskHigh` even if explicitly enabled), protecting the 8 most recent tool
+ *   results and latest unmasked read of edited files.
  * - Compaction circuit breaker (default 2 consecutive failures -> 8-turn
  *   cooldown; resets on native_ok or dropping <= maskLow).
  * - Low-cost summarization: passes `thinkingLevel = "off"` to `piNativeCompact`
@@ -28,7 +32,8 @@ import type { ExtensionAPI, ExtensionContext, FileOperations, ProjectedSessionEn
 import { DEFAULT_COMPACTION_SETTINGS, buildSessionProjection, compact as piNativeCompact, convertToLlm, estimateTokens, serializeConversation } from "@earendil-works/pi-coding-agent";
 
 type CompactionPreparation = Parameters<typeof piNativeCompact>[0];
-export interface Watermarks { effectiveWindow: number; softThreshold: number; maskHigh: number; maskLow: number; }
+export interface Watermarks { contextWindow: number; effectiveWindow: number; softThreshold: number; hardThreshold: number; maskHigh: number; maskLow: number; }
+export interface ImageMaskConfig { keepRecentImages: number; maxImageAgeTurns: number; isLargeContext: boolean; }
 export interface BoundedSnapshot { text: string; bytes: number; ledgerBytes: number; relayReads: number; files: string[]; truncated: boolean; workDir: string; }
 interface ToolCallMeta { name: string; filePath?: string; }
 export interface ObsMaskState {
@@ -37,6 +42,7 @@ export interface ObsMaskState {
   lastAppliedSavedTokens: number;
   usageReflectedSavedTokens: number;
   lastContextAssistantCount: number;
+  lastObsMaskAssistantTurn?: number;
   totalMaskedEvents: number;
   totalMaskedImages: number;
   totalImageKbSaved: number;
@@ -63,9 +69,11 @@ const MAX_BASH_LEDGER_BYTES = 500;
 const MAX_READ_IMAGES = 80;
 const MAX_ERROR_SIGS = 12;
 const DEFAULT_CONTEXT_WINDOW = 200_000, DEFAULT_MAX_WINDOW_TOKENS = 200_000, MIN_CONTEXT_WINDOW = 8_192;
+const LARGE_CONTEXT_WINDOW_THRESHOLD = 500_000, LARGE_CONTEXT_MAX_WINDOW_TOKENS = 750_000;
 const DEFAULT_RESERVE_TOKENS = 40_000, DEFAULT_KEEP_RECENT_TOKENS = 20_000;
 const DEFAULT_CB_MAX_FAILURES = 2, DEFAULT_CB_COOLDOWN_TURNS = 8;
 const DEFAULT_OBS_MASK_KEEP_RECENT = 8, MIN_OBS_MASK_CHARS = 800, OBS_MASK_PREFIX = "[obs_masked ";
+const MIN_TURNS_BETWEEN_OBS_MASKS = 8;
 const DEFAULT_OBS_MASK_KEEP_RECENT_IMAGES = 3, DEFAULT_OBS_MASK_MAX_IMAGE_AGE_TURNS = 12, OBS_IMAGE_MASK_PREFIX = "[obs_image_masked ";
 const SOFT_WRAPUP_NOTICE =
   "\n[time_budget_notice: 75% of audit budget elapsed — stop heavy scripts now, summarize verified defects found so far, and immediately emit your final CRITIC_VERDICT: PASS or FAIL.]";
@@ -89,8 +97,23 @@ const isObsMaskEnabled = (): boolean => {
   const s = process.env.ENABLE_OBS_MASK?.trim().toLowerCase();
   return !s || (s !== "0" && s !== "false" && s !== "off");
 };
-const getKeepRecentImages = (): number => parseIntEnv("RSI_OBS_MASK_KEEP_RECENT_IMAGES", DEFAULT_OBS_MASK_KEEP_RECENT_IMAGES, -1);
-const getMaxImageAgeTurns = (): number => parseIntEnv("RSI_OBS_MASK_MAX_IMAGE_AGE_TURNS", DEFAULT_OBS_MASK_MAX_IMAGE_AGE_TURNS, -1);
+export function resolveImageMaskConfig(contextWindow: number): ImageMaskConfig {
+  const isLargeContext = contextWindow >= LARGE_CONTEXT_WINDOW_THRESHOLD;
+  return {
+    keepRecentImages: parseIntEnv(
+      "RSI_OBS_MASK_KEEP_RECENT_IMAGES",
+      isLargeContext ? -1 : DEFAULT_OBS_MASK_KEEP_RECENT_IMAGES,
+      -1,
+    ),
+    maxImageAgeTurns: parseIntEnv(
+      "RSI_OBS_MASK_MAX_IMAGE_AGE_TURNS",
+      isLargeContext ? -1 : DEFAULT_OBS_MASK_MAX_IMAGE_AGE_TURNS,
+      -1,
+    ),
+    isLargeContext,
+  };
+}
+const getObsMaskCooldownTurns = (): number => parseIntEnv("RSI_OBS_MASK_COOLDOWN_TURNS", MIN_TURNS_BETWEEN_OBS_MASKS, 0);
 const getSoftWrapupEpochSec = (): number | null => {
   const raw = process.env.RSI_SOFT_WRAPUP_EPOCH_SEC?.trim() ?? "";
   if (!raw) return null;
@@ -670,27 +693,46 @@ function parseSoftCompactOverride(): number | null {
   return Number.isFinite(n) ? (n <= 0 ? 0 : Math.floor(n)) : null;
 }
 
+function resolveMaxWindowOverride(): number | null {
+  for (const name of ["RSI_COMPACT_MAX_WINDOW_TOKENS", "COMPACT_MAX_WINDOW_TOKENS"]) {
+    const raw = process.env[name]?.trim() ?? "";
+    if (!raw) continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && Math.floor(n) >= MIN_CONTEXT_WINDOW) return Math.floor(n);
+  }
+  return null;
+}
+
 export function resolveWatermarks(ctx: ExtensionContext | undefined, usageWindow?: unknown): Watermarks {
-  const maxWin = parseIntEnv("RSI_COMPACT_MAX_WINDOW_TOKENS", DEFAULT_MAX_WINDOW_TOKENS, MIN_CONTEXT_WINDOW);
   let ctxWin: unknown;
   try { ctxWin = typeof ctx?.getContextUsage === "function" ? ctx.getContextUsage()?.contextWindow : undefined; } catch {}
   const picked = [usageWindow, ctxWin, ctx?.model?.contextWindow].find(
     (c): c is number => typeof c === "number" && Number.isFinite(c) && Math.floor(c) >= MIN_CONTEXT_WINDOW,
   );
-  const effectiveWindow = Math.min(picked ? Math.floor(picked) : DEFAULT_CONTEXT_WINDOW, maxWin);
+  const contextWindow = picked ? Math.floor(picked) : DEFAULT_CONTEXT_WINDOW;
+  const defaultMaxWin = contextWindow >= LARGE_CONTEXT_WINDOW_THRESHOLD
+    ? LARGE_CONTEXT_MAX_WINDOW_TOKENS
+    : DEFAULT_MAX_WINDOW_TOKENS;
+  const maxWin = resolveMaxWindowOverride() ?? defaultMaxWin;
+  const effectiveWindow = Math.min(contextWindow, maxWin);
   const realMaskHigh = Math.floor(effectiveWindow * 0.75);
   const realMaskLow = Math.floor(effectiveWindow * 0.45);
+  const realSoft = Math.floor(effectiveWindow * 0.8);
+  const realHard = Math.floor(effectiveWindow * 0.9);
   const override = parseSoftCompactOverride();
   if (override !== null && override > 0) {
     const ovHigh = Math.max(1, Math.min(override - 1, Math.floor(override * 0.94)));
     const ovLow = Math.max(1, Math.min(ovHigh - 1, Math.floor(override * 0.56)));
     const maskHigh = Math.min(realMaskHigh, ovHigh);
     const maskLow = Math.max(1, Math.min(maskHigh - 1, Math.min(realMaskLow, ovLow)));
-    return { effectiveWindow, softThreshold: override, maskHigh, maskLow };
+    const hardThreshold = Math.min(realHard, Math.max(override + 1, Math.floor(override * 1.125)));
+    return { contextWindow, effectiveWindow, softThreshold: override, hardThreshold, maskHigh, maskLow };
   }
   return {
+    contextWindow,
     effectiveWindow,
-    softThreshold: override === 0 ? 0 : Math.floor(effectiveWindow * 0.8),
+    softThreshold: override === 0 ? 0 : realSoft,
+    hardThreshold: realHard,
     maskHigh: realMaskHigh,
     maskLow: realMaskLow,
   };
@@ -828,7 +870,7 @@ function buildObsPlaceholder(msg: LooseMsg, rawText: string, callMeta: ToolCallM
     const chosen = firstErrorLine(rawText);
     if (chosen) errPart = ` err=${JSON.stringify(chosen)}`;
   }
-  return `${OBS_MASK_PREFIX}tool=${tool} chars=${rawText.length}${ptr}${errPart}; re-read if needed]`;
+  return `${OBS_MASK_PREFIX}tool=${tool} chars=${rawText.length}${ptr}${errPart} (omitted from earlier turn)]`;
 }
 
 function makeImageStickyKey(msg: LooseMsg, imgIdx: number): string {
@@ -861,7 +903,7 @@ function maskImageBlocks(
       const kb = imageBlockApproxKb(b);
       nextContent.push({
         type: "text" as const,
-        text: `${OBS_IMAGE_MASK_PREFIX}path=${safePath} mime=${mime} approx_kb=${kb}; re-read if needed]`,
+        text: `${OBS_IMAGE_MASK_PREFIX}path=${safePath} mime=${mime} approx_kb=${kb} (omitted from earlier turn)]`,
       });
       count += 1;
       kbSaved += kb;
@@ -881,10 +923,10 @@ export function maskContextMessages(
   if (!isObsMaskEnabled() || !Array.isArray(messages) || !messages.length) return undefined;
   let usage: { tokens?: unknown; contextWindow?: unknown } | undefined;
   try { usage = typeof ctx?.getContextUsage === "function" ? ctx.getContextUsage() : undefined; } catch {}
-  const { maskHigh, maskLow } = resolveWatermarks(ctx, usage?.contextWindow);
+  const { contextWindow, maskHigh, maskLow, hardThreshold } = resolveWatermarks(ctx, usage?.contextWindow);
   const keepRecent = parseIntEnv("RSI_OBS_MASK_KEEP_RECENT", DEFAULT_OBS_MASK_KEEP_RECENT, 0);
-  const keepRecentImages = getKeepRecentImages();
-  const maxImageAgeTurns = getMaxImageAgeTurns();
+  const { keepRecentImages, maxImageAgeTurns, isLargeContext } = resolveImageMaskConfig(contextWindow);
+  const obsMaskCooldown = getObsMaskCooldownTurns();
   const callMetaById = new Map<string, ToolCallMeta>();
   const editedFiles = new Set<string>();
   const latestUnmaskedReadByPath = new Map<string, number>();
@@ -948,7 +990,6 @@ export function maskContextMessages(
   let maskedTextCount = 0, maskedImageMsgCount = 0, activeImageBlocksMasked = 0, activeImageKbSaved = 0;
   let newlyMaskedImages = 0, newlyImageKbSaved = 0;
 
-  // Phase 1: Image LRU masking (runs regardless of text maskHigh watermark).
   const rawTokByIdx = new Array<number>(messages.length);
   for (let i = 0; i < messages.length; i++) {
     const rawTok = safeMsgTokens(messages[i]);
@@ -957,29 +998,42 @@ export function maskContextMessages(
   }
   const currentTokByIdx = rawTokByIdx.slice();
 
-  if (keepRecentImages >= 0 || maxImageAgeTurns > 0) {
-    for (const i of imageToolResultIdxs) {
-      const m = messages[i] as LooseMsg;
-      const imgKey = imgKeyByIdx.get(i);
-      const wasSticky = Boolean(imgKey && obsState.stickyMaskedImageKeys.has(imgKey));
+  const applyImageMaskAt = (i: number, imgKey: string | undefined, wasSticky: boolean): number => {
+    const m = out[i] as LooseMsg;
+    const cid = typeof m.toolCallId === "string" ? m.toolCallId.trim() : "";
+    const fp = callMetaById.get(cid)?.filePath ?? normPathProp(m.details);
+    const hit = maskImageBlocks(m, fp);
+    if (!hit) return 0;
+    const prevTok = currentTokByIdx[i];
+    const nextTok = safeMsgTokens(hit.msg);
+    const saved = Math.max(0, prevTok - nextTok);
+    out[i] = hit.msg;
+    currentTokByIdx[i] = nextTok;
+    maskedImageMsgCount += 1;
+    activeImageBlocksMasked += hit.count;
+    activeImageKbSaved += hit.kbSaved;
+    if (imgKey && !wasSticky) {
+      obsState.stickyMaskedImageKeys.add(imgKey);
+      newlyMaskedImages += hit.count;
+      newlyImageKbSaved += hit.kbSaved;
+    }
+    return saved;
+  };
+
+  // Phase 1a: Re-apply sticky image masks (and run unconditional image LRU only on <500k models).
+  const imageMaskConfigured = keepRecentImages >= 0 || maxImageAgeTurns > 0;
+  for (const i of imageToolResultIdxs) {
+    const imgKey = imgKeyByIdx.get(i);
+    const wasSticky = Boolean(imgKey && obsState.stickyMaskedImageKeys.has(imgKey));
+    if (wasSticky) {
+      applyImageMaskAt(i, imgKey, true);
+      continue;
+    }
+    if (!isLargeContext && imageMaskConfigured) {
       const imgPos = imgAssistantPosByIdx.get(i) ?? assistantCount;
       const isAged = maxImageAgeTurns > 0 && assistantCount - imgPos >= maxImageAgeTurns;
       const isBeyondLru = keepRecentImages >= 0 && !protectedImgIdxs.has(i);
-      if (!wasSticky && !isAged && !isBeyondLru) continue;
-      const cid = typeof m.toolCallId === "string" ? m.toolCallId.trim() : "";
-      const fp = callMetaById.get(cid)?.filePath ?? normPathProp(m.details);
-      const hit = maskImageBlocks(m, fp);
-      if (!hit) continue;
-      out[i] = hit.msg;
-      currentTokByIdx[i] = safeMsgTokens(hit.msg);
-      maskedImageMsgCount += 1;
-      activeImageBlocksMasked += hit.count;
-      activeImageKbSaved += hit.kbSaved;
-      if (imgKey && !wasSticky) {
-        obsState.stickyMaskedImageKeys.add(imgKey);
-        newlyMaskedImages += hit.count;
-        newlyImageKbSaved += hit.kbSaved;
-      }
+      if (isAged || isBeyondLru) applyImageMaskAt(i, imgKey, false);
     }
   }
 
@@ -1023,8 +1077,32 @@ export function maskContextMessages(
   let currentTotalTokens = stickyVisibleTokens + systemOverhead;
   let newlyMasked = 0;
 
-  // Phase 3: New text masking when total context crosses maskHigh.
-  if (currentTotalTokens >= maskHigh) {
+  const rawLastMaskTurn = typeof obsState.lastObsMaskAssistantTurn === "number" ? obsState.lastObsMaskAssistantTurn : -1;
+  const lastMaskTurn = rawLastMaskTurn >= 0 && rawLastMaskTurn <= assistantCount ? rawLastMaskTurn : -1;
+  const inObsMaskCooldown =
+    obsMaskCooldown > 0 && lastMaskTurn >= 0 && assistantCount - lastMaskTurn < obsMaskCooldown;
+  const allowHighWatermarkMask =
+    currentTotalTokens >= maskHigh && (!inObsMaskCooldown || currentTotalTokens >= hardThreshold);
+
+  // Phase 1b: On >=500k models, even explicitly enabled image masking is gated behind maskHigh (+ cooldown).
+  if (isLargeContext && imageMaskConfigured && allowHighWatermarkMask) {
+    for (const i of imageToolResultIdxs) {
+      const imgKey = imgKeyByIdx.get(i);
+      if (imgKey && obsState.stickyMaskedImageKeys.has(imgKey)) continue;
+      const imgPos = imgAssistantPosByIdx.get(i) ?? assistantCount;
+      const isAged = maxImageAgeTurns > 0 && assistantCount - imgPos >= maxImageAgeTurns;
+      const isBeyondLru = keepRecentImages >= 0 && !protectedImgIdxs.has(i);
+      if (!isAged && !isBeyondLru) continue;
+      const saved = applyImageMaskAt(i, imgKey, false);
+      if (saved > 0) {
+        stickyVisibleTokens = Math.max(0, stickyVisibleTokens - saved);
+        currentTotalTokens = Math.max(0, currentTotalTokens - saved);
+      }
+    }
+  }
+
+  // Phase 3: New text masking when total context crosses maskHigh (respecting turn cooldown below hardThreshold).
+  if (allowHighWatermarkMask && currentTotalTokens >= maskHigh) {
     for (const i of toolResultIdxs) {
       if (currentTotalTokens <= maskLow) break;
       const key = keyByIdx.get(i);
@@ -1039,6 +1117,9 @@ export function maskContextMessages(
       stickyVisibleTokens = Math.max(0, stickyVisibleTokens - hit.saved);
       currentTotalTokens = Math.max(0, currentTotalTokens - hit.saved);
     }
+  }
+  if (newlyMasked > 0 || (isLargeContext && newlyMaskedImages > 0)) {
+    obsState.lastObsMaskAssistantTurn = assistantCount;
   }
   obsState.lastAppliedSavedTokens = Math.max(0, rawVisibleTokens - stickyVisibleTokens);
   obsState.lastContextAssistantCount = assistantCount;
@@ -1104,8 +1185,24 @@ export default function (pi: ExtensionAPI) {
   let primaryWorkdir: string | null = null;
   let ledgerHydrated = false;
   let softWrapupNoticeEmitted = false;
+  let configLogged = false;
   const ledger = new AutoLedger();
   if (process.env.TASK_WORKDIR) ledger.setWorkdir(process.env.TASK_WORKDIR);
+  const maybeLogConfig = (ctx: ExtensionContext | undefined, usageWindow?: unknown) => {
+    if (configLogged) return;
+    let ctxWin: unknown;
+    try { ctxWin = typeof ctx?.getContextUsage === "function" ? ctx.getContextUsage()?.contextWindow : undefined; } catch {}
+    const hasWin = [usageWindow, ctxWin, ctx?.model?.contextWindow].some(
+      (c): c is number => typeof c === "number" && Number.isFinite(c) && Math.floor(c) >= MIN_CONTEXT_WINDOW,
+    );
+    if (!hasWin) return;
+    configLogged = true;
+    const wm = resolveWatermarks(ctx, usageWindow);
+    const imgCfg = resolveImageMaskConfig(wm.contextWindow);
+    console.error(
+      `[rsi-compact] config contextWindow=${wm.contextWindow} effectiveWindow=${wm.effectiveWindow} maskHigh=${wm.maskHigh} maskLow=${wm.maskLow} softThreshold=${wm.softThreshold} hardThreshold=${wm.hardThreshold} keepRecentImages=${imgCfg.keepRecentImages} maxImageAgeTurns=${imgCfg.maxImageAgeTurns} obsMaskCooldown=${getObsMaskCooldownTurns()}`,
+    );
+  };
   const maybeHydrateLedger = (ctx: ExtensionContext | undefined, trigger: string) => {
     if (ledgerHydrated) return;
     try {
@@ -1128,6 +1225,7 @@ export default function (pi: ExtensionAPI) {
     lastAppliedSavedTokens: 0,
     usageReflectedSavedTokens: 0,
     lastContextAssistantCount: -1,
+    lastObsMaskAssistantTurn: -1,
     totalMaskedEvents: 0,
     totalMaskedImages: 0,
     totalImageKbSaved: 0,
@@ -1142,6 +1240,7 @@ export default function (pi: ExtensionAPI) {
     obsState.lastAppliedSavedTokens = 0;
     obsState.usageReflectedSavedTokens = 0;
     obsState.lastContextAssistantCount = -1;
+    obsState.lastObsMaskAssistantTurn = -1;
     obsState.lastMaskedCount = 0;
     obsState.lastMaskedImageCount = 0;
     obsState.lastImageKbSaved = 0;
@@ -1166,6 +1265,7 @@ export default function (pi: ExtensionAPI) {
     primaryWorkdir = null;
     ledgerHydrated = false;
     softWrapupNoticeEmitted = false;
+    configLogged = false;
     ledger.reset();
     resetObsMaskState();
     resetCircuitBreaker(false, "session_reset");
@@ -1371,6 +1471,7 @@ export default function (pi: ExtensionAPI) {
       if (primaryWorkdir) ledger.setWorkdir(primaryWorkdir);
     }
     maybeHydrateLedger(ctx, "before_agent_start");
+    maybeLogConfig(ctx);
   });
   pi.on("tool_execution_start", (event) => {
     try {
@@ -1430,7 +1531,12 @@ export default function (pi: ExtensionAPI) {
     lastCompactionCycleAudited = false;
   });
   pi.on("context", (event, ctx) => {
-    try { return maskContextMessages(event?.messages, ctx, obsState); } catch { return undefined; }
+    try {
+      maybeLogConfig(ctx);
+      return maskContextMessages(event?.messages, ctx, obsState);
+    } catch {
+      return undefined;
+    }
   });
   pi.on("session_before_compact", async (event, ctx) =>
     runWrappedCompaction(event.preparation, ctx, event.customInstructions, event.signal, event.reason ?? "hook"),
