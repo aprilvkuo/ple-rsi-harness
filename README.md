@@ -34,7 +34,7 @@ The harness also preserves native support for `google-cloud/claude-opus-5-5` (`a
 | `taskbridge.py` | Competition serve/relay protocol |
 | `package.json`, `package-lock.json` | Pinned Pi 1.1.0 dependency tree |
 
-## KV-Cache-Safe 1M Scaling & Bounded Critic (v1.1)
+## KV-Cache-Safe 1M Scaling & Bounded Critic (v1.1.1)
 
 - **Large-Context (`>=500k`) Watermark & Image-LRU Protection (`rsi-compact.ts`)**: Models with
   `contextWindow >= 500,000` (e.g., `1,048,576`-token Gemini 4) automatically scale their effective
@@ -48,7 +48,9 @@ The harness also preserves native support for `google-cloud/claude-opus-5-5` (`a
 - **Single-Round Bounded Critic-Repair & Usage Telemetry (`harness.py`)**: Defaults to 1 focused
   read-only Critic round (`RSI_CRITIC_MAX_ROUNDS=1`, `CRITIC_MAX_SEC=600`, soft wrap-up at `450s`)
   targeting score-blocking hard constraints, physical/operating-mode boundary transitions, numerical
-  consistency, and missing deliverables, plus one compact `[rsi-usage]` telemetry line per turn.
+  consistency, and missing deliverables. Repair replaces Solver's saved `final_message` only on
+  clean `rc=0`, non-timeout, non-rollback, `stop`-terminated non-tool completion (preserving Solver's
+  answer on timeout/error/rollback/tool-use rounds), plus one compact `[rsi-usage]` line per turn.
 
 ## Verification & Local Testing
 

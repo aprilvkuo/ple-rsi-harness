@@ -683,6 +683,10 @@ class Run:
         0,
     )
     self.last_text = ""
+    self.last_stop_reason = ""
+    self.last_had_tool_calls = False
+    self.final_stop_text = ""
+    self.rc: int | None = None
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage."""
@@ -698,12 +702,23 @@ class Run:
       tool_calls = sum(
           1
           for b in content
-          if isinstance(b, dict) and b.get("type") == "toolCall"
+          if isinstance(b, dict)
+          and b.get("type") in ("toolCall", "tool_use", "tool_call")
       )
       text_stripped = text.strip()
       if text_stripped:
         self.last_text = text_stripped
-      stop_reason = message.get("stopReason")
+      raw_stop_reason = message.get("stopReason")
+      stop_reason = (
+          raw_stop_reason.strip() if isinstance(raw_stop_reason, str) else ""
+      )
+      has_tool_call = tool_calls > 0
+      self.last_stop_reason = stop_reason
+      self.last_had_tool_calls = has_tool_call
+      if stop_reason == "stop" and not has_tool_call and text_stripped:
+        self.final_stop_text = text_stripped
+      else:
+        self.final_stop_text = ""
       # input_tokens counts cached prompt tokens too
       u = message.get("usage") or {}
       raw_in = int(u.get("input", 0) or 0)
@@ -855,12 +870,58 @@ async def _run_pi(
   )
   if wall_timeout_sec is None:
     done = await coro
+    run.rc = done.code
     return done, run, bool(done.stopped)
   try:
     done = await asyncio.wait_for(coro, timeout=max(1.0, wall_timeout_sec))
+    run.rc = done.code
     return done, run, bool(done.stopped)
   except asyncio.TimeoutError:
+    run.rc = -1
     return None, run, True
+
+
+def _resolve_repair_final(
+    best_final: str,
+    repair_run: Run,
+    *,
+    backup_restored: bool,
+    repair_timed_out: bool,
+) -> tuple[str, bool, str]:
+  """Commits Repair's final_message only on clean stop-terminated completion.
+
+  Preserves Solver's `best_final` unless Repair exited cleanly (`rc == 0`),
+  did not time out, did not trigger backup rollback, and ended its final
+  assistant turn with `stopReason == "stop"`, zero tool calls, and non-empty
+  terminal text.
+  """
+  candidate = repair_run.final_stop_text.strip()
+  rc = repair_run.rc
+  stop_reason = repair_run.last_stop_reason
+  had_tools = repair_run.last_had_tool_calls
+  if (
+      not backup_restored
+      and not repair_timed_out
+      and rc == 0
+      and stop_reason == "stop"
+      and not had_tools
+      and bool(candidate)
+  ):
+    return candidate, True, "clean_stop"
+  reasons: list[str] = []
+  if backup_restored:
+    reasons.append("backup_restored")
+  if repair_timed_out:
+    reasons.append("timed_out")
+  if rc != 0:
+    reasons.append(f"rc={rc}")
+  if stop_reason != "stop":
+    reasons.append(f"stop_reason={stop_reason or 'none'}")
+  if had_tools:
+    reasons.append("had_tool_calls")
+  if not candidate:
+    reasons.append("empty_final_stop_text")
+  return best_final, False, "+".join(reasons) or "rejected"
 
 
 def _has_substantive_final_message(text: str | None) -> bool:
@@ -1034,7 +1095,11 @@ async def solve(session: taskbridge.Session) -> str:
         raise RuntimeError(
             f"pi exited with {code} before the model answered: {stderr_tail}"
         )
-      best_final = solver_run.last_text or FALLBACK_EMPTY_FINAL
+      best_final = (
+          solver_run.final_stop_text.strip()
+          or solver_run.last_text
+          or FALLBACK_EMPTY_FINAL
+      )
       session.final_message = best_final
       solver_session_file = _latest_session_file(sessions_dir)
 
@@ -1206,7 +1271,7 @@ async def solve(session: taskbridge.Session) -> str:
               session_dir=sessions_dir,
               session_file=solver_session_file,
           )
-          _, repair_run, repair_timed_out = await _run_pi(
+          repair_done, repair_run, repair_timed_out = await _run_pi(
               repair_argv,
               session,
               model,
@@ -1238,7 +1303,7 @@ async def solve(session: taskbridge.Session) -> str:
                 note(session),
                 include_verify=True,
             )
-            _, repair_run, repair_timed_out = await _run_pi(
+            repair_done, repair_run, repair_timed_out = await _run_pi(
                 repair_argv,
                 session,
                 r_model,
@@ -1251,6 +1316,8 @@ async def solve(session: taskbridge.Session) -> str:
                 wall_timeout_sec=float(repair_budget),
             )
         repair_sec = time.monotonic() - t_r0
+        if repair_run.rc is None:
+          repair_run.rc = repair_done.code if repair_done is not None else -1
 
         backup_restored = False
         issues: list[str] = []
@@ -1258,6 +1325,13 @@ async def solve(session: taskbridge.Session) -> str:
           backup_restored, issues = await _verify_and_maybe_restore(
               session, backup_dir
           )
+        best_final, repair_final_adopted, final_reason = _resolve_repair_final(
+            best_final,
+            repair_run,
+            backup_restored=backup_restored,
+            repair_timed_out=repair_timed_out,
+        )
+        session.final_message = best_final
         issue_part = f" issues={','.join(issues)}" if issues else ""
         await _log_critic(
             session,
@@ -1265,15 +1339,24 @@ async def solve(session: taskbridge.Session) -> str:
             f" critic_sec={critic_sec:.1f} repair_sec={repair_sec:.1f}"
             f" critic_modified={critic_modified}"
             f" backup_restored={str(backup_restored).lower()}"
-            f" repair_mode={repair_mode} repair_timeout={str(repair_timed_out).lower()}"
+            f" repair_mode={repair_mode} repair_rc={repair_run.rc}"
+            f" repair_timeout={str(repair_timed_out).lower()}"
+            f" final_adopted={str(repair_final_adopted).lower()}"
             f"{issue_part}",
         )
-        if backup_restored:
-          break
-        if repair_run.last_text:
-          best_final = repair_run.last_text
-          session.final_message = best_final
-        if repair_timed_out:
+        if not repair_final_adopted:
+          await _log_critic(
+              session,
+              f"[rsi-critic] round={round_idx} mode={audit_mode}"
+              f" preserve_solver_final reason={final_reason}"
+              f" rc={repair_run.rc}"
+              f" timed_out={str(repair_timed_out).lower()}"
+              f" backup_restored={str(backup_restored).lower()}"
+              f" stop_reason={repair_run.last_stop_reason or 'none'}"
+              f" had_tool_calls={str(repair_run.last_had_tool_calls).lower()}"
+              f" final_stop_len={len(repair_run.final_stop_text.strip())}",
+          )
+        if backup_restored or repair_timed_out or repair_run.rc != 0:
           break
         if round_idx < max_rounds:
           # Refresh deliverables list for any subsequent round.
